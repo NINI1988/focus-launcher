@@ -46,12 +46,14 @@ jobs:
           mkdir -p "$HOME/.android"
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
           unset KEYSTORE_BASE64
+          # Hosted runners may otherwise use XDG_CONFIG_HOME/.android for debug signing.
+          export ANDROID_USER_HOME="$HOME/.android"
           expected=$(keytool -exportcert -keystore "$keystore" -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1)
           if [ "$expected" != "$FOCUS_DEBUG_CERT_SHA256" ]; then
             echo '::error::The secret does not contain the expected local debug signing certificate.'
             exit 1
           fi
-          ./gradlew -Dorg.gradle.java.home="$JAVA_HOME" :app:signingReport :app:assembleRelease
+          ./gradlew -Dorg.gradle.java.home="$JAVA_HOME" :app:assembleRelease
           tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           certs=$("$tools/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk | sed -n 's/.*certificate SHA-256 digest: *//p' | sort -u)
           if [ "$certs" != "$expected" ]; then
