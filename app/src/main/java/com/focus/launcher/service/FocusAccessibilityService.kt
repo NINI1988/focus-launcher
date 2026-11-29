@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.util.LruCache
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
@@ -17,7 +18,7 @@ import androidx.core.content.ContextCompat
 import com.focus.launcher.BlockActivity
 import com.focus.launcher.Graph
 import com.focus.launcher.data.AppLimit
-import com.focus.launcher.data.ForegroundAttributor
+import com.focus.launcher.data.CustomTabCredit
 import com.focus.launcher.util.formatMinutes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -37,9 +38,7 @@ class FocusAccessibilityService : AccessibilityService() {
 
     private val main = Handler(Looper.getMainLooper())
     private val activityCache = LruCache<String, Boolean>(256)
-    private val foregroundAttributor = ForegroundAttributor { pkg ->
-        pkg == packageName || pkg == "com.android.systemui" || Graph.apps.isHomeApp(pkg)
-    }
+    private val tabs = CustomTabCredit { Graph.apps.isHomeApp(it) || it == packageName }
 
     private var currentPkg: String? = null
     private var sessionStart = 0L
@@ -55,7 +54,6 @@ class FocusAccessibilityService : AccessibilityService() {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     cancelTimers()
-                    foregroundAttributor.reset()
                     Graph.limits.sessionConsent = null // the next unlock is a new visit
                 }
                 // After unlocking, the same app is back in front without a fresh window event.
@@ -66,6 +64,7 @@ class FocusAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        Log.i(TAG, "connected")
         instance = this
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -76,19 +75,21 @@ class FocusAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
-        val sourcePkg = event.packageName?.toString() ?: return
+        val pkg = event.packageName?.toString() ?: return
         val cls = event.className?.toString() ?: return
         // Keyboards, dialogs, the notification shade and toasts also raise this event.
         // Only a real activity means the foreground app changed.
-        if (!isActivity(sourcePkg, cls)) return
-        val pkg = foregroundAttributor.resumed(sourcePkg, cls)
+        if (!isActivity(pkg, cls)) return
         // Back on a home screen: the visit the user agreed to is over. (Focus's own wall is in
         // this package too, and is of course not a home screen.)
         if (Graph.limits.sessionConsent != null && cls != BlockActivity::class.java.name && Graph.apps.isHomeApp(pkg)) {
             Graph.limits.sessionConsent = null
         }
-        if (pkg == currentPkg) return
-        currentPkg = pkg
+        // A browser's Custom Tab belongs to the app that opened it (issue 51): its time counts for
+        // that app, so that app's timer keeps running instead of the browser's.
+        val front = tabs.resumed(pkg, cls, System.currentTimeMillis())
+        if (front == currentPkg) return
+        currentPkg = front
         sessionStart = System.currentTimeMillis()
         generation++
         evaluate()
@@ -165,7 +166,10 @@ class FocusAccessibilityService : AccessibilityService() {
             // About to block: confirm with the usage log that this app really is still in front.
             val actuallyInFront = if (remaining <= 0) Graph.usage.lastResumedPackage(since) else null
             main.post {
-                if (gen != generation || currentPkg != pkg) return@post
+                if (gen != generation || currentPkg != pkg) {
+                    Log.i(TAG, "$pkg: result dropped, $currentPkg is in front now")
+                    return@post
+                }
                 when {
                     remaining > 0 -> scheduleFor(pkg, remaining)
                     actuallyInFront != null && actuallyInFront != pkg && actuallyInFront != packageName -> {
@@ -183,6 +187,8 @@ class FocusAccessibilityService : AccessibilityService() {
 
     /** Arms the timer for the moment today's allowance runs out, plus an optional heads-up before it. */
     private fun scheduleFor(pkg: String, remaining: Long) {
+        // One line per visit to a limited app: `adb logcat -s FocusTimer` shows what the service decided.
+        Log.i(TAG, "$pkg: wall in ${remaining / 1000} s")
         main.postDelayed(check, remaining.coerceAtLeast(1_500) + 300)
         val warnMs = Graph.settings.value.warnMinutes * 60_000L
         if (warnMs > 0 && remaining > warnMs + 5_000) {
@@ -215,6 +221,7 @@ class FocusAccessibilityService : AccessibilityService() {
     }
 
     private fun block(pkg: String, usedMs: Long, limit: AppLimit) {
+        Log.i(TAG, "$pkg: wall")
         Graph.limits.recordBlocked(pkg)
         val intent = BlockActivity.intent(this, pkg, usedMs, limit.minutes, midSession = true)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -225,6 +232,8 @@ class FocusAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val TAG = "FocusTimer"
+
         @Volatile
         private var instance: FocusAccessibilityService? = null
 

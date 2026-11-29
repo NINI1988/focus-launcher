@@ -60,8 +60,10 @@ class DayUsage(
         const val HOUR_MS = 3_600_000L
 
         /** Bump whenever the way usage is computed changes, so days cached the old way are redone. */
-        // 4: browser Custom Tab time is attributed to the app that opened it.
-        const val CACHE_VERSION = 4
+        // 3: time in the Settings app is no longer mistaken for time on a home screen.
+        // 4: time in a browser's Custom Tab goes to the app that opened it (CustomTabCredit).
+        // 5: replace the fork's Custom Tab attribution with upstream's CustomTabCredit.
+        const val CACHE_VERSION = 5
 
         fun empty(date: LocalDate) = DayUsage(date, emptyMap(), 0)
 
@@ -211,23 +213,16 @@ class UsageRepository(private val context: Context, private val apps: () -> AppR
     fun lastResumedPackage(since: Long): String? {
         if (!hasAccess()) return null
         val events = try {
-            usm.queryEvents((since - LOOKBACK_MS).coerceAtLeast(0), System.currentTimeMillis() + 1000)
+            usm.queryEvents(since, System.currentTimeMillis() + 1000)
         } catch (_: Exception) {
             return null
         } ?: return null
-        val attributor = ForegroundAttributor { it in ignoredPackages() }
         val e = UsageEvents.Event()
+        val tabs = customTabCredit()
         var last: String? = null
         while (events.hasNextEvent()) {
             events.getNextEvent(e)
-            val pkg = e.packageName ?: continue
-            when (e.eventType) {
-                UsageEvents.Event.ACTIVITY_RESUMED -> {
-                    val attributed = attributor.resumed(pkg, e.className)
-                    if (e.timeStamp >= since) last = attributed
-                }
-                UsageEvents.Event.ACTIVITY_PAUSED -> attributor.paused(pkg, e.className)
-            }
+            if (e.eventType == UsageEvents.Event.ACTIVITY_RESUMED) last = tabs.resumed(e.packageName, e.className, e.timeStamp)
         }
         return last
     }
@@ -260,17 +255,19 @@ class UsageRepository(private val context: Context, private val apps: () -> AppR
         return set
     }
 
-    /** Feeds one system event to [tracker]; returns true when it was an unlock. */
-    private fun dispatch(e: UsageEvents.Event, tracker: ForegroundTracker, attributor: ForegroundAttributor): Boolean {
+    private fun customTabCredit(): CustomTabCredit {
+        val ignored = ignoredPackages()
+        return CustomTabCredit { it in ignored }
+    }
+
+    /** Feeds one system event to [tracker], through [tabs]; returns true when it was an unlock. */
+    private fun dispatch(e: UsageEvents.Event, tracker: ForegroundTracker, tabs: CustomTabCredit): Boolean {
         val pkg = e.packageName ?: return false
         val ts = e.timeStamp
         when (e.eventType) {
-            UsageEvents.Event.ACTIVITY_RESUMED -> tracker.resumed(attributor.resumed(pkg, e.className), ts)
-            UsageEvents.Event.ACTIVITY_PAUSED -> tracker.paused(attributor.paused(pkg, e.className), ts)
-            UsageEvents.Event.SCREEN_NON_INTERACTIVE, UsageEvents.Event.DEVICE_SHUTDOWN -> {
-                attributor.reset()
-                tracker.screenOff(ts)
-            }
+            UsageEvents.Event.ACTIVITY_RESUMED -> tracker.resumed(tabs.resumed(pkg, e.className, ts), ts)
+            UsageEvents.Event.ACTIVITY_PAUSED -> tracker.paused(tabs.paused(pkg, e.className), ts)
+            UsageEvents.Event.SCREEN_NON_INTERACTIVE, UsageEvents.Event.DEVICE_SHUTDOWN -> tracker.screenOff(ts)
             UsageEvents.Event.KEYGUARD_HIDDEN -> {
                 tracker.tick(ts)
                 return true
@@ -293,8 +290,8 @@ class UsageRepository(private val context: Context, private val apps: () -> AppR
         private val hours = HashMap<String, LongArray>()
         private var unlocks = 0
         private val event = UsageEvents.Event()
-        private val attributor = ForegroundAttributor { it in ignored }
         private val tracker = ForegroundTracker(COVER_GRACE_MS) { pkg, start, end -> if (add(hours, pkg, start, end)) version++ }
+        private val tabs = customTabCredit()
 
         /** Everything before this instant has been read. Starts early so a session that straddles midnight is seen whole. */
         var consumedUntil = dayStart - LOOKBACK_MS
@@ -315,7 +312,7 @@ class UsageRepository(private val context: Context, private val apps: () -> AppR
             } ?: return
             while (events.hasNextEvent()) {
                 events.getNextEvent(event)
-                if (dispatch(event, tracker, attributor) && event.timeStamp in dayStart until dayEnd) {
+                if (dispatch(event, tracker, tabs) && event.timeStamp in dayStart until dayEnd) {
                     unlocks++
                     version++
                 }
@@ -385,12 +382,12 @@ class UsageRepository(private val context: Context, private val apps: () -> AppR
             }
         }
 
-        val attributor = ForegroundAttributor { it in ignored }
         val tracker = ForegroundTracker(COVER_GRACE_MS, ::add)
+        val tabs = customTabCredit()
         val e = UsageEvents.Event()
         while (events.hasNextEvent()) {
             events.getNextEvent(e)
-            if (dispatch(e, tracker, attributor) && e.timeStamp >= rangeStart) {
+            if (dispatch(e, tracker, tabs) && e.timeStamp >= rangeStart) {
                 val day = Instant.ofEpochMilli(e.timeStamp).atZone(zone).toLocalDate()
                 unlocks[day] = (unlocks[day] ?: 0) + 1
             }
