@@ -3,7 +3,7 @@ name: Focus NINI private test APK
 # Fork-only signing. Pull requests keep using the unchanged upstream Build workflow.
 on:
   push:
-    branches: [main, 'feature/**']
+    branches: [main]
     paths-ignore: ['.claude/**', '**.md']
   workflow_dispatch:
 
