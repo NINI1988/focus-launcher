@@ -51,11 +51,11 @@ jobs:
             echo '::error::The secret does not contain the expected local debug signing certificate.'
             exit 1
           fi
-          ./gradlew -Dorg.gradle.java.home="$JAVA_HOME" :app:assembleRelease
+          ./gradlew -Dorg.gradle.java.home="$JAVA_HOME" :app:signingReport :app:assembleRelease
           tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
           certs=$("$tools/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk | sed -n 's/.*certificate SHA-256 digest: *//p' | sort -u)
           if [ "$certs" != "$expected" ]; then
-            echo '::error::The release APK certificate differs from the local debug keystore.'
+            echo "::error::The release APK certificate differs from the local debug keystore (expected $expected, found $certs)."
             exit 1
           fi
           echo 'Release APK verified: signed with the existing local debug certificate.'
